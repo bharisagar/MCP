@@ -1,0 +1,32 @@
+# SAM CLI configuration for stateful MCP on ECS Fargate
+# Docs: https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/serverless-sam-cli-config.html
+
+version = 0.1
+
+# ============================================================
+# Infrastructure stack (VPC, ALB, ECR, CloudWatch)
+# ============================================================
+[mcp-infrastructure]
+[mcp-infrastructure.deploy]
+[mcp-infrastructure.deploy.parameters]
+stack_name = "mcp-infrastructure"
+region = "ap-south-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+s3_prefix = "mcp-infrastructure"
+no_fail_on_empty_changeset = true
+
+# ============================================================
+# ECS stack (Cluster, Task Definition, Service)
+# ============================================================
+[mcp-ecs]
+[mcp-ecs.deploy]
+[mcp-ecs.deploy.parameters]
+stack_name = "mcp-ecs"
+region = "ap-south-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+s3_prefix = "mcp-ecs"
+no_fail_on_empty_changeset = true

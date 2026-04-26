@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Stateful MCP on ECS Fargate — ECS resources:
+  Cluster, task definition, service with rolling deployment.
+
+Parameters:
+  imageUri:
+    Type: String
+    Description: Container image URI from ECR
+
+  targetGroupArn:
+    Type: String
+    Description: ALB target group ARN for load balancer registration
+
+  privateSubnet1Id:
+    Type: String
+    Description: Private subnet 1 ID for ECS tasks
+
+  privateSubnet2Id:
+    Type: String
+    Description: Private subnet 2 ID for ECS tasks
+
+  taskSecurityGroupId:
+    Type: String
+    Description: Security group ID for ECS tasks
+
+  logGroupName:
+    Type: String
+    Description: CloudWatch log group name for container logs
+
+Resources:
+  # ============================================================
+  # ECS Cluster
+  # ============================================================
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: mcp-fargate-cluster
+      CapacityProviders:
+        - FARGATE
+
+  # ============================================================
+  # Task Execution Role — ECR pull + CloudWatch logs
+  # ============================================================
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # ============================================================
+  # Task Definition
+  # ============================================================
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: mcp-fargate-task
+      Cpu: "1024"
+      Memory: "2048"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: mcp_container
+          Image: !Ref imageUri
+          Essential: true
+          StopTimeout: 120
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref logGroupName
+              awslogs-region: ap-south-1
+              awslogs-stream-prefix: mcp
+
+  # ============================================================
+  # ECS Service
+  # ============================================================
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: mcp-fargate-service
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      DesiredCount: 2
+      LaunchType: FARGATE
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 50
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      LoadBalancers:
+        - ContainerName: mcp_container
+          ContainerPort: 8000
+          TargetGroupArn: !Ref targetGroupArn
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets:
+            - !Ref privateSubnet1Id
+            - !Ref privateSubnet2Id
+          SecurityGroups:
+            - !Ref taskSecurityGroupId
+
+# ============================================================
+# Outputs
+# ============================================================
+Outputs:
+  ClusterName:
+    Description: ECS Cluster Name
+    Value: !Ref Cluster
+
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt Service.Name
+
+  TaskDefinitionArn:
+    Description: ECS Task Definition ARN
+    Value: !Ref Task
