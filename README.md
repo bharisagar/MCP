@@ -14,6 +14,97 @@ https://github.com/AvinashDalvi89/stateful-mcp-on-ecs-fargate-example
 
 We extended it, deployed it on AWS, reproduced the problem, fixed it, force deployed again, captured AWS Console evidence, and then tore the resources down.
 
+## What Is MCP?
+
+MCP means **Model Context Protocol**.
+
+It is a protocol that lets an AI client call external tools, read resources, and interact with systems in a structured way. Instead of hard-coding every integration inside the model or client, MCP gives the client a standard way to talk to an MCP server.
+
+In this project:
+
+- The **MCP client** is the Python test client in `test_client/test_client.py`.
+- The **MCP server** is the FastMCP application running inside ECS Fargate.
+- The **MCP tools** are Python functions exposed from `src/tools.py`.
+- The **MCP transport** is Streamable HTTP at `/mcp`.
+- The **logical session state** is the per-client data written and read by the MCP tools.
+
+Simple flow:
+
+```text
+MCP client -> HTTP /mcp -> FastMCP server -> MCP tool -> session store
+```
+
+The important point is that MCP can have state at more than one layer. The tool can have state, but the MCP HTTP transport can also have its own session handling. That is exactly where the ECS Fargate deployment problem appeared.
+
+## Stateful And Stateless In This Project
+
+### Stateful
+
+Stateful means the server remembers something from earlier requests.
+
+In this project, the original stateful behavior had two kinds of state:
+
+1. **Application/tool state**
+   - Example: values written by `set_session_value()`.
+   - This is the data the MCP tools need across requests.
+   - In the original version, this lived in container memory.
+
+2. **MCP transport session state**
+   - Example: the Streamable HTTP session known by the FastMCP session manager.
+   - This is internal transport-level state used before the tool handler runs.
+   - In the default stateful Streamable HTTP mode, this also lived in container memory.
+
+That works on one container. It becomes risky on ECS Fargate because Fargate tasks are temporary.
+
+When ECS replaces a task:
+
+```text
+Old task memory disappears
+New task has no memory of old transport sessions
+Client may be routed to the new task
+Default stateful Streamable HTTP can return "Session not found"
+```
+
+### Stateless
+
+Stateless means a single container does not need to remember transport session data between requests.
+
+In our final working version:
+
+- FastMCP runs with `stateless_http=True`.
+- The server does not depend on one task's in-memory Streamable HTTP session registry.
+- The client sends a stable logical `Mcp-Session-Id`.
+- Tool state is stored in external Redis, not inside the Fargate task.
+
+So the container can be replaced, but the session data still exists outside the container.
+
+```text
+Old ECS task dies
+New ECS task receives request
+Client sends same logical Mcp-Session-Id
+New task reads logical session state from Redis
+Request succeeds
+```
+
+### Why Redis Alone Was Not Enough
+
+Redis solved only the application/tool state problem.
+
+The first Redis-backed attempt still failed because the default FastMCP Streamable HTTP transport session registry was still in memory inside each task. When the ALB sent the client to a new task, the new task did not know the old MCP transport session and returned:
+
+```text
+Session not found
+```
+
+That happened before our Redis-backed tool code could help.
+
+The fix was to combine both:
+
+```text
+Stateless MCP Streamable HTTP
++ external Redis logical session state
+```
+
 ## The Problem
 
 ECS Fargate tasks are disposable. During a force deployment or rolling deployment:
@@ -69,6 +160,129 @@ MCP_STATELESS_HTTP=true
 ```
 
 ## Final Architecture
+
+The live AWS test used these services:
+
+- **Amazon ECR** to store the Docker image.
+- **AWS CloudFormation** to create and delete infrastructure.
+- **Amazon VPC** with public and private subnets.
+- **Application Load Balancer** to receive HTTP traffic.
+- **Amazon ECS on AWS Fargate** to run the MCP server containers.
+- **Amazon ElastiCache for Redis** to store logical MCP session data outside the tasks.
+- **Amazon CloudWatch Logs** to capture application logs.
+
+GitHub Markdown does not render the official AWS icon pack directly unless those icons are added as image assets. To keep this README portable, the architecture below uses AWS service names in a Mermaid diagram that renders directly on GitHub.
+
+```mermaid
+flowchart LR
+    client["MCP Test Client"]
+    ecr["Amazon ECR\nmcp-fargate-server image"]
+    cfn["AWS CloudFormation\nmcp-infrastructure + mcp-ecs"]
+    alb["Application Load Balancer\npublic subnets"]
+    tg["ALB Target Group\nsticky sessions enabled"]
+    ecs["Amazon ECS Service\nmcp-fargate-service"]
+    taskA["AWS Fargate Task A\nFastMCP server\n/mcp + /health"]
+    taskB["AWS Fargate Task B\nFastMCP server\n/mcp + /health"]
+    redis["Amazon ElastiCache Redis\nexternal logical session store"]
+    logs["Amazon CloudWatch Logs\ncontainer logs"]
+
+    client -->|"HTTP /mcp and /health"| alb
+    alb --> tg
+    tg --> taskA
+    tg --> taskB
+    ecs --> taskA
+    ecs --> taskB
+    taskA -->|"read/write Mcp-Session-Id state"| redis
+    taskB -->|"read/write Mcp-Session-Id state"| redis
+    taskA --> logs
+    taskB --> logs
+    ecr -->|"container image"| ecs
+    cfn -->|"creates"| alb
+    cfn -->|"creates"| ecs
+    cfn -->|"creates"| redis
+```
+
+### Network Layout
+
+```mermaid
+flowchart TB
+    internet["Internet / local test client"]
+
+    subgraph vpc["AWS VPC"]
+        subgraph public["Public subnets"]
+            alb["Application Load Balancer"]
+            nat["NAT Gateway"]
+        end
+
+        subgraph private["Private subnets"]
+            task1["Fargate task\nFastMCP container"]
+            task2["Fargate task\nFastMCP container"]
+            redis["ElastiCache Redis"]
+        end
+    end
+
+    internet --> alb
+    alb --> task1
+    alb --> task2
+    task1 --> redis
+    task2 --> redis
+    task1 --> nat
+    task2 --> nat
+```
+
+Security group intent:
+
+- ALB accepts HTTP from the client.
+- ECS tasks accept traffic only from the ALB security group.
+- Redis accepts traffic only from the ECS task security group.
+- Redis is not public.
+
+### Request Flow After The Fix
+
+```mermaid
+sequenceDiagram
+    participant Client as MCP client
+    participant ALB as Application Load Balancer
+    participant TaskA as Fargate task A
+    participant TaskB as Fargate task B
+    participant Redis as ElastiCache Redis
+
+    Client->>ALB: initialize /mcp
+    ALB->>TaskA: route request
+    TaskA-->>Client: stateless response
+    Client->>ALB: call set_session_value with Mcp-Session-Id
+    ALB->>TaskA: route request
+    TaskA->>Redis: write logical session state
+    Redis-->>TaskA: OK
+    TaskA-->>Client: tool result
+    Note over TaskA,TaskB: ECS force new deployment starts
+    ALB->>TaskB: later request routed to new task
+    TaskB->>Redis: read same logical Mcp-Session-Id state
+    Redis-->>TaskB: session data
+    TaskB-->>Client: HTTP 200 tool result
+```
+
+### ECS Force Deployment Flow
+
+```mermaid
+flowchart TD
+    start["Service stable\n2 desired tasks running"]
+    force["Force new deployment"]
+    newTask["ECS starts replacement task"]
+    healthy["New task passes ALB health checks"]
+    drain["Old task enters target group draining"]
+    traffic["ALB routes traffic to healthy task"]
+    redisState["New task reads logical session from Redis"]
+    success["Client continues with HTTP 200\nNo Session not found errors"]
+
+    start --> force
+    force --> newTask
+    newTask --> healthy
+    healthy --> drain
+    drain --> traffic
+    traffic --> redisState
+    redisState --> success
+```
 
 ```text
 Client
@@ -218,30 +432,29 @@ MCP_STATELESS_HTTP=true
 
 ```text
 .
-├── Dockerfile
-├── Makefile
-├── README.md
-├── evidence/
-│   ├── README.md
-│   ├── screenshots/
-│   ├── 08-health.json
-│   ├── 12-client-during-force-deploy.jsonl
-│   ├── 21-client-stateless-force-deploy.jsonl
-│   ├── 25-stateless-client-summary.json
-│   └── 28-cloudwatch-tail.txt
-├── sam/
-│   ├── infrastructure.yaml
-│   └── ecs.yaml
-├── src/
-│   ├── server.py
-│   ├── session_store.py
-│   ├── tools.py
-│   ├── health.py
-│   └── shutdown.py
-└── test_client/
-    └── test_client.py
+|-- Dockerfile
+|-- Makefile
+|-- README.md
+|-- evidence/
+|   |-- README.md
+|   |-- screenshots/
+|   |-- 08-health.json
+|   |-- 12-client-during-force-deploy.jsonl
+|   |-- 21-client-stateless-force-deploy.jsonl
+|   |-- 25-stateless-client-summary.json
+|   `-- 28-cloudwatch-tail.txt
+|-- sam/
+|   |-- infrastructure.yaml
+|   `-- ecs.yaml
+|-- src/
+|   |-- server.py
+|   |-- session_store.py
+|   |-- tools.py
+|   |-- health.py
+|   `-- shutdown.py
+`-- test_client/
+    `-- test_client.py
 ```
-
 ## Prerequisites
 
 - AWS CLI configured with permissions for ECS, ECR, CloudFormation, EC2, ELB, CloudWatch Logs, IAM, and ElastiCache.
