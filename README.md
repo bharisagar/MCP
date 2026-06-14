@@ -365,6 +365,80 @@ The screenshots show:
 - Revision 2 deployment success.
 - CloudFormation teardown in progress.
 
+Click any screenshot below to open the full-size evidence image.
+
+### 1. ECR image pushed
+
+[![ECR repository with initial Redis image](evidence/screenshots/01-ecr-image-initial.png)](evidence/screenshots/01-ecr-image-initial.png)
+
+This proves the container image was pushed to Amazon ECR before ECS deployment.
+
+### 2. ECS task definition revision 1
+
+[![ECS task definition revision 1](evidence/screenshots/02-task-definition-revision-1.png)](evidence/screenshots/02-task-definition-revision-1.png)
+
+This proves the Fargate task definition was created and active.
+
+### 3. ECS service healthy before deployment
+
+[![ECS service healthy on revision 1](evidence/screenshots/03-ecs-service-healthy-revision-1.png)](evidence/screenshots/03-ecs-service-healthy-revision-1.png)
+
+This proves the ECS service was running and healthy before forcing a new deployment.
+
+### 4. ECS task logs
+
+[![ECS task logs showing application startup and health checks](evidence/screenshots/04-ecs-task-logs.png)](evidence/screenshots/04-ecs-task-logs.png)
+
+This proves the FastMCP container started successfully and was receiving ALB health checks.
+
+### 5. Force new deployment action
+
+[![ECS force new deployment menu](evidence/screenshots/05-force-new-deployment-menu.png)](evidence/screenshots/05-force-new-deployment-menu.png)
+
+This proves the deployment replacement test was triggered from the ECS console.
+
+### 6. Deployment in progress with pending task
+
+[![ECS deployment in progress with one pending task](evidence/screenshots/06-deployment-in-progress-pending-task.png)](evidence/screenshots/06-deployment-in-progress-pending-task.png)
+
+This proves ECS started a replacement task while the service was still serving traffic.
+
+### 7. Deployment in progress with three running tasks
+
+[![ECS deployment in progress with three running tasks](evidence/screenshots/07-deployment-in-progress-three-running.png)](evidence/screenshots/07-deployment-in-progress-three-running.png)
+
+This proves old and new tasks overlapped during the rolling deployment.
+
+### 8. Target group draining old task
+
+[![ALB target group with old target draining](evidence/screenshots/08-target-group-draining-target.png)](evidence/screenshots/08-target-group-draining-target.png)
+
+This proves the old Fargate task entered draining while new healthy targets were available.
+
+### 9. ECR images after rebuild
+
+[![ECR repository with two images after rebuild](evidence/screenshots/09-ecr-two-images-after-rebuild.png)](evidence/screenshots/09-ecr-two-images-after-rebuild.png)
+
+This proves a second image was pushed for the stateless HTTP fix.
+
+### 10. Stateless deployment in progress
+
+[![Stateless deployment in progress on revision 2](evidence/screenshots/10-stateless-deployment-in-progress.png)](evidence/screenshots/10-stateless-deployment-in-progress.png)
+
+This proves the fixed revision was rolled out through ECS.
+
+### 11. Stateless deployment success
+
+[![Stateless deployment success with two healthy targets](evidence/screenshots/11-stateless-deployment-success.png)](evidence/screenshots/11-stateless-deployment-success.png)
+
+This proves the final ECS deployment reached success with healthy targets.
+
+### 12. CloudFormation teardown
+
+[![CloudFormation stack delete in progress](evidence/screenshots/12-cloudformation-delete-progress.png)](evidence/screenshots/12-cloudformation-delete-progress.png)
+
+This proves the test resources were cleaned up after evidence capture.
+
 ## Teardown
 
 Delete ECS first:
