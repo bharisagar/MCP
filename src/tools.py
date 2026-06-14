@@ -40,6 +40,18 @@ def _require_session(session_id: str) -> dict:
     return state
 
 
+def _ensure_session(session_id: str) -> None:
+    """Create a missing session before the first write.
+
+    In stateless Streamable HTTP mode, the transport does not keep an SDK-level
+    session registry. A client-provided ``Mcp-Session-Id`` becomes the logical
+    session key, and the first write initializes it in Redis.
+    """
+    assert session_store is not None
+    if session_store.get_session(session_id) is None:
+        session_store.create_session(session_id)
+
+
 async def set_session_value(key: str, value: str, ctx: Context) -> dict:
     """Write a key-value pair into the current session's state.
 
@@ -52,7 +64,7 @@ async def set_session_value(key: str, value: str, ctx: Context) -> dict:
     """
     assert session_store is not None
     session_id: str = ctx.session_id
-    _require_session(session_id)
+    _ensure_session(session_id)
     updated = session_store.set_value(session_id, key, value)
     return {"session_id": session_id, "task_id": task_id, "state": updated}
 

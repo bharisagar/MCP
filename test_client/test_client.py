@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -100,16 +101,21 @@ def _initialize_session(
         return None
 
     session_id = resp.headers.get(SESSION_ID_HEADER)
+    session_source = "server"
+    if session_id is None:
+        session_id = f"client-{uuid.uuid4().hex}"
+        session_source = "client_generated"
 
     _log({
         "timestamp": _now(),
         "event": "session_initialized",
         "http_status": resp.status_code,
         "session_id": session_id,
+        "session_source": session_source,
         "response_body": _safe_json(resp),
     })
 
-    if resp.status_code != 200 or session_id is None:
+    if resp.status_code != 200:
         return None
 
     # Send initialized notification (no id field — it's a notification).

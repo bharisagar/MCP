@@ -23,6 +23,7 @@ class TestCreateApp:
         assert "task_id" in body
         assert "start_time" in body
         assert "active_sessions" in body
+        assert body["session_store"] == "memory"
 
     def test_health_endpoint_active_sessions_starts_at_zero(self) -> None:
         mcp = create_app()

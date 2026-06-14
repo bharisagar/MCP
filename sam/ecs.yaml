@@ -28,6 +28,15 @@ Parameters:
     Type: String
     Description: CloudWatch log group name for container logs
 
+  redisEndpointAddress:
+    Type: String
+    Description: Redis endpoint address for shared MCP session state
+
+  redisEndpointPort:
+    Type: String
+    Default: "6379"
+    Description: Redis endpoint port
+
 Resources:
   # ============================================================
   # ECS Cluster
@@ -76,6 +85,13 @@ Resources:
           PortMappings:
             - ContainerPort: 8000
               Protocol: tcp
+          Environment:
+            - Name: REDIS_URL
+              Value: !Sub "redis://${redisEndpointAddress}:${redisEndpointPort}/0"
+            - Name: SESSION_TTL_SECONDS
+              Value: "86400"
+            - Name: MCP_STATELESS_HTTP
+              Value: "true"
           LogConfiguration:
             LogDriver: awslogs
             Options:

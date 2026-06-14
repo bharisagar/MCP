@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 
 from src.health import build_health_response
 from src.logging_config import setup_logging
-from src.session_store import SessionStore
+from src.session_store import SessionStore, create_session_store
 from src.shutdown import create_sigterm_handler
 from src.tools import setup
 
@@ -56,7 +56,7 @@ def create_app() -> FastMCP:
     """Build and configure the MCP server with all routes and handlers."""
     start_time = datetime.datetime.now(datetime.timezone.utc)
     logger = setup_logging()
-    session_store = SessionStore()
+    session_store = create_session_store()
 
     mcp = FastMCP("stateful-mcp-server")
     mcp.add_middleware(SessionInitMiddleware(session_store))
@@ -74,7 +74,12 @@ def create_app() -> FastMCP:
 def main() -> None:
     """Start the MCP server on 0.0.0.0:8000."""
     mcp = create_app()
-    app = mcp.http_app(stateless_http=False)
+    stateless_http = os.environ.get("MCP_STATELESS_HTTP", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    app = mcp.http_app(stateless_http=stateless_http)
     uvicorn.run(app, host="0.0.0.0", port=8000)
 
 

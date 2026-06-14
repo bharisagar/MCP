@@ -10,13 +10,13 @@ from unittest.mock import patch
 
 import pytest
 
-from src.session_store import SessionStore
+from src.session_store import InMemorySessionStore, SessionStore
 from src.shutdown import create_sigterm_handler
 
 
 @pytest.fixture()
 def store() -> SessionStore:
-    return SessionStore()
+    return InMemorySessionStore()
 
 
 @pytest.fixture()

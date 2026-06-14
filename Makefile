@@ -62,6 +62,8 @@ deploy-ecs:
 	$(eval PRIV_SUBNET_2   := $(call cfn_output,PrivateSubnet2Id))
 	$(eval TASK_SG         := $(call cfn_output,TaskSecurityGroupId))
 	$(eval LOG_GROUP       := $(call cfn_output,McpServerLogGroupName))
+	$(eval REDIS_HOST      := $(call cfn_output,RedisEndpointAddress))
+	$(eval REDIS_PORT      := $(call cfn_output,RedisEndpointPort))
 	@if [ -z "$(TG_ARN)" ]; then \
 		echo "ERROR: Could not resolve infrastructure outputs. Is the $(INFRA_STACK) stack deployed?"; \
 		exit 1; \
@@ -80,7 +82,9 @@ deploy-ecs:
 			privateSubnet1Id=$(PRIV_SUBNET_1) \
 			privateSubnet2Id=$(PRIV_SUBNET_2) \
 			taskSecurityGroupId=$(TASK_SG) \
-			logGroupName=$(LOG_GROUP)
+			logGroupName=$(LOG_GROUP) \
+			redisEndpointAddress=$(REDIS_HOST) \
+			redisEndpointPort=$(REDIS_PORT)
 	@echo "==> ECS deployment complete."
 
 ## Deploy everything: infrastructure first, then ECS

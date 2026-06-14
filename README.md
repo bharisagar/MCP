@@ -1,207 +1,424 @@
-# Stateful MCP Server on ECS Fargate
+# Stateful MCP Servers on ECS Fargate
 
-A production experiment to observe what happens to active MCP sessions during ECS rolling deployments. This is **not** a tutorial — it's an instrumented testbed for studying in-memory session state loss, sticky session behavior, and graceful shutdown timing on Fargate.
+This repository is an end-to-end practical test of a production question:
 
-## What This Does
+**Can a stateful MCP server survive ECS Fargate force deployments?**
 
-- Deploys a **stateful FastMCP server** (Python) that holds session context in memory
-- Routes traffic through an **ALB with sticky sessions** (`lb_cookie`) to ECS Fargate tasks
-- Configures **rolling deployments** so you can trigger task replacement and watch sessions break
-- Includes a **test client** that runs long multi-turn MCP sessions and logs every interaction
-- Instruments **SIGTERM handling** with a 25s drain period and structured logging
-- Sends everything to **CloudWatch** so you can reconstruct the exact failure timeline
+The final answer from the live test is:
 
-## Architecture
+**Yes, but Redis-backed tool state alone is not enough. The MCP Streamable HTTP transport session registry must also stop depending on one container's memory. In this implementation we use stateless Streamable HTTP plus Redis-backed logical session state.**
 
+This project was based on the experiment from:
+
+https://github.com/AvinashDalvi89/stateful-mcp-on-ecs-fargate-example
+
+We extended it, deployed it on AWS, reproduced the problem, fixed it, force deployed again, captured AWS Console evidence, and then tore the resources down.
+
+## The Problem
+
+ECS Fargate tasks are disposable. During a force deployment or rolling deployment:
+
+1. ECS starts new replacement tasks.
+2. The new tasks register with the ALB target group.
+3. Old tasks are deregistered and enter draining.
+4. ECS sends `SIGTERM` to old containers.
+5. Old container memory disappears.
+
+If an MCP server keeps session data only in process memory, the session can break when the client is routed to a new task.
+
+ALB sticky sessions can delay this problem, but they do not solve it. When a target is draining, unhealthy, or removed, the ALB can route the client to a different task.
+
+## What We Tested
+
+The original experiment used:
+
+- FastMCP server on ECS Fargate.
+- Streamable HTTP endpoint at `/mcp`.
+- ALB with sticky sessions.
+- ECS rolling deployment.
+- In-memory session store.
+- A client that repeatedly calls MCP tools.
+
+We added:
+
+- ElastiCache Redis.
+- Redis-backed MCP tool state.
+- Health endpoint proof showing the active session backend.
+- Stateless Streamable HTTP mode.
+- Client-generated logical `Mcp-Session-Id`.
+- Evidence capture from AWS Console, CloudWatch, ECS, ALB, and test-client logs.
+
+## Key Discovery
+
+The first Redis attempt still failed.
+
+Redis moved our application/tool state out of the task, but FastMCP's stateful Streamable HTTP transport still kept active MCP transport sessions in process memory. When traffic moved to a new ECS task, the new task did not recognize the old `Mcp-Session-Id` and returned:
+
+```text
+Session not found
 ```
-Internet → ALB (sticky sessions, lb_cookie) → ECS Fargate (private subnets)
-                                                ├── Task 1: MCP Server (session state in memory)
-                                                └── Task 2: MCP Server (session state in memory)
+
+That error happened before our tool handler ran, which means Redis-backed tool state was necessary but not sufficient.
+
+The working solution was:
+
+```text
+MCP_STATELESS_HTTP=true
++ Redis-backed logical session state
++ client-provided Mcp-Session-Id
 ```
 
-- VPC with public/private subnets across 2 AZs in `ap-south-1`
-- ALB in public subnets, ECS tasks in private subnets (NAT gateway for outbound)
-- Rolling deployment: 50% min healthy, 200% max
-- Target group: 300s deregistration delay, 86400s sticky cookie
-- Container: 120s stop timeout, SIGTERM handler with 25s drain
+## Final Architecture
+
+```text
+Client
+  -> Application Load Balancer
+  -> ECS Fargate service
+       -> Task A: FastMCP server
+       -> Task B: FastMCP server
+  -> ElastiCache Redis
+```
+
+Redis is outside the Fargate task. This is important.
+
+Do not run Redis as a sidecar inside the same Fargate task for this use case. A sidecar Redis container dies with the task and does not solve deployment replacement.
+
+## Final Result
+
+During the successful force-deployment test:
+
+```json
+{
+  "http_status_counts": {
+    "200": 141
+  },
+  "unique_task_ids": [
+    "eb83d8d37aa448758abe33e410d17864",
+    "8454af6040484b64b252adf5d0448fff"
+  ],
+  "first_task_id": "eb83d8d37aa448758abe33e410d17864",
+  "last_task_id": "8454af6040484b64b252adf5d0448fff",
+  "max_state_size": 70,
+  "session_not_found_count": 0,
+  "error_rows": 0,
+  "session_complete": true
+}
+```
+
+This proves:
+
+- The client crossed from one ECS task to another.
+- The session continued after task replacement.
+- Redis state accumulated up to 70 keys.
+- Every MCP request returned HTTP `200`.
+- There were zero `Session not found` errors.
+- The session completed during ECS deployment replacement.
+
+## What Changed In The Code
+
+### Redis And Memory Session Stores
+
+`src/session_store.py` now contains:
+
+- `SessionStore`: common interface.
+- `InMemorySessionStore`: local/demo backend.
+- `RedisSessionStore`: shared backend for ECS tasks.
+- `create_session_store()`: selects backend from environment.
+
+Backend selection:
+
+```text
+REDIS_URL set     -> RedisSessionStore
+REDIS_URL missing -> InMemorySessionStore
+```
+
+### Stateless Streamable HTTP
+
+`src/server.py` reads:
+
+```text
+MCP_STATELESS_HTTP=true
+```
+
+When enabled, FastMCP starts with:
+
+```python
+mcp.http_app(stateless_http=True)
+```
+
+This avoids depending on a per-task in-memory Streamable HTTP transport session registry.
+
+### Logical MCP Session ID
+
+In stateless mode, the server does not issue a transport session ID. The test client generates a stable logical session ID:
+
+```text
+client-<uuid>
+```
+
+It sends this value on every tool call:
+
+```text
+Mcp-Session-Id: client-...
+```
+
+FastMCP exposes that header through `ctx.session_id`, and our tools use it as the Redis key.
+
+### Lazy Session Creation
+
+`set_session_value()` creates the logical Redis session on first write if the key does not exist.
+
+`get_session_state()` still fails for a never-seen session, which keeps reads honest.
+
+### Health Endpoint
+
+`/health` now returns the active backend:
+
+```json
+{
+  "status": "healthy",
+  "active_sessions": 0,
+  "session_store": "redis"
+}
+```
+
+## AWS Infrastructure
+
+`sam/infrastructure.yaml` creates:
+
+- VPC
+- Public subnets
+- Private subnets
+- NAT gateway
+- Application Load Balancer
+- ALB target group
+- ALB sticky sessions
+- ECR repository
+- CloudWatch log groups
+- ElastiCache Redis
+- Redis security group allowing inbound traffic only from ECS tasks
+
+`sam/ecs.yaml` creates:
+
+- ECS cluster
+- ECS task execution role
+- Fargate task definition
+- ECS service
+- ALB service attachment
+
+The container receives:
+
+```text
+REDIS_URL=redis://<elasticache-endpoint>:6379/0
+SESSION_TTL_SECONDS=86400
+MCP_STATELESS_HTTP=true
+```
+
+## Repository Layout
+
+```text
+.
+├── Dockerfile
+├── Makefile
+├── README.md
+├── evidence/
+│   ├── README.md
+│   ├── screenshots/
+│   ├── 08-health.json
+│   ├── 12-client-during-force-deploy.jsonl
+│   ├── 21-client-stateless-force-deploy.jsonl
+│   ├── 25-stateless-client-summary.json
+│   └── 28-cloudwatch-tail.txt
+├── sam/
+│   ├── infrastructure.yaml
+│   └── ecs.yaml
+├── src/
+│   ├── server.py
+│   ├── session_store.py
+│   ├── tools.py
+│   ├── health.py
+│   └── shutdown.py
+└── test_client/
+    └── test_client.py
+```
 
 ## Prerequisites
 
-- Python 3.12+
-- Docker or Podman
-- AWS CLI configured with credentials for `ap-south-1`
-- AWS SAM CLI (`pip install aws-sam-cli`)
+- AWS CLI configured with permissions for ECS, ECR, CloudFormation, EC2, ELB, CloudWatch Logs, IAM, and ElastiCache.
+- Docker Desktop or Docker Engine.
+- Python 3.12+.
+- AWS region used in this test: `ap-south-1`.
 
-## Project Structure
+SAM is optional. The Makefile uses `sam deploy`, but this test was also run with direct `aws cloudformation deploy`.
 
-```
-├── src/
-│   ├── server.py           # FastAPI + FastMCP entry point
-│   ├── session_store.py    # In-memory session state (dict of dicts)
-│   ├── tools.py            # MCP tools: set_session_value, get_session_state
-│   ├── health.py           # GET /health endpoint with task metadata
-│   ├── shutdown.py         # SIGTERM handler (25s drain + logging)
-│   └── logging_config.py   # Structured JSON logger for CloudWatch
-├── test_client/
-│   └── test_client.py      # Cookie-aware multi-turn MCP session driver
-├── sam/
-│   ├── infrastructure.yaml # VPC, ALB, security groups, ECR, CloudWatch
-│   ├── ecs.yaml            # ECS cluster, task definition, service
-│   └── samconfig.toml      # SAM deployment configuration
-├── Dockerfile              # uv-based Python 3.12 Alpine, PID 1
-├── Makefile                # Build and deploy targets
-├── requirements.txt        # Runtime dependencies
-└── dev-requirements.txt    # Test dependencies (pytest, hypothesis)
-```
+## Deploy
 
-## Quick Start
-
-### Step 1: Deploy Core Infrastructure
-
-Deploy the VPC, ALB, security groups, ECR repository, and CloudWatch log groups:
+### 1. Deploy Infrastructure
 
 ```bash
 make deploy-infra
 ```
 
-This creates the `sam/infrastructure.yaml` stack. Note the outputs — they're needed for the ECS deployment.
-
-### Step 2: Build and Push Container Image
-
-Build the MCP server Docker image and push it to ECR:
+AWS CLI equivalent:
 
 ```bash
-make build
+aws cloudformation deploy \
+  --region ap-south-1 \
+  --template-file sam/infrastructure.yaml \
+  --stack-name mcp-infrastructure \
+  --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+  --no-fail-on-empty-changeset
 ```
 
-This builds from the `Dockerfile`, tags the image, and pushes to the ECR repository created in Step 1.
-
-### Step 3: Deploy ECS Resources
-
-Deploy the ECS cluster, task definition, and service:
+### 2. Build And Push Image
 
 ```bash
-make deploy-ecs
+make build IMAGE_TAG=redis
 ```
 
-This creates the `sam/ecs.yaml` stack, wiring in the infrastructure outputs (target group ARN, subnet IDs, security group, log group, image URI).
-
-Or deploy everything in one shot:
+### 3. Deploy ECS
 
 ```bash
-make deploy
+make deploy-ecs IMAGE_TAG=redis
 ```
 
-### Step 4: Run the Test Client
-
-Once the service is up and the ALB health checks pass, run the test client:
-
-```bash
-python test_client/test_client.py \
-  --endpoint http://mcp-fargate-alb-45496042.ap-south-1.elb.amazonaws.com/mcp \
-  --calls 50 \
-  --delay 5
-```
-
-This establishes a cookie-aware MCP session and makes 50 tool calls with 5s between each. Every call is logged with timestamps, session IDs, and HTTP status codes.
-
-### Step 5: Trigger a Rolling Deployment
-
-While the test client is running, trigger a deployment to observe session disruption:
-
-```bash
-# Bump the image version and redeploy
-make build
-make deploy-ecs
-```
-
-Watch the test client logs for:
-- **Session cookie changes** — indicates the ALB routed to a different task
-- **HTTP 404 responses** — the new task doesn't have the old session state
-- **Connection errors** — the old task was terminated mid-request
-
-## Observing the Experiment
-
-### Shutdown Timeline
-
-During a rolling deployment, the layered shutdown sequence looks like:
-
-```
-t=0s       ECS starts draining old task (ALB deregistration begins)
-t=0-300s   ALB continues routing sticky sessions to draining task
-t=300s     Deregistration delay expires, ALB removes target
-           ECS sends SIGTERM to container
-t=300-325s SIGTERM handler: logs sessions, sleeps 25s, continues serving
-t=325s     Process exits gracefully
-t=420s     SIGKILL if process hasn't exited (120s stopTimeout)
-```
-
-### CloudWatch Logs
-
-Query the MCP server logs to reconstruct the timeline:
-
-```
-# Find SIGTERM events
-fields @timestamp, event, active_session_count
-| filter event = "sigterm_received"
-| sort @timestamp desc
-
-# Find tool calls for a specific session
-fields @timestamp, session_id, tool_name, task_id
-| filter session_id = "your-session-id"
-| sort @timestamp asc
-```
-
-### Health Check
-
-Verify which task is serving your requests:
+### 4. Verify Health
 
 ```bash
 curl http://<ALB_DNS_NAME>/health
 ```
 
-Returns:
+Expected:
+
 ```json
 {
   "status": "healthy",
-  "task_id": "arn:aws:ecs:ap-south-1:...:task/...",
-  "start_time": "2026-04-26T10:00:00.000000",
-  "active_sessions": 3
+  "session_store": "redis"
 }
 ```
 
-## MCP Tools
+## Run The Force Deployment Test
 
-The server exposes two tools over Streamable HTTP at `/mcp`:
+Start the client:
 
-- `set_session_value(key, value)` — writes a key-value pair into the current session's in-memory state
-- `get_session_state()` — reads back all accumulated state for the current session
+```bash
+python test_client/test_client.py \
+  --endpoint http://<ALB_DNS_NAME>/mcp \
+  --calls 70 \
+  --delay 2
+```
 
-## Configuration
+While the client is running, force a new ECS deployment:
 
-Key infrastructure parameters (defined in SAM templates):
+```bash
+aws ecs update-service \
+  --region ap-south-1 \
+  --cluster mcp-fargate-cluster \
+  --service mcp-fargate-service \
+  --force-new-deployment
+```
 
-| Parameter | Value | Description |
-|-----------|-------|-------------|
-| Region | ap-south-1 | AWS region |
-| VPC CIDR | 10.0.0.0/16 | VPC address space |
-| Task CPU | 1024 | 1 vCPU |
-| Task Memory | 2048 | 2 GB |
-| Stop Timeout | 120s | Time between SIGTERM and SIGKILL |
-| Deregistration Delay | 300s | ALB target drain time |
-| Sticky Cookie Duration | 86400s | 24 hours |
-| Min Healthy Percent | 50% | Rolling deployment minimum |
-| Max Percent | 200% | Rolling deployment maximum |
-| Log Retention | 7 days | CloudWatch log group retention |
+Wait for service stability:
+
+```bash
+aws ecs wait services-stable \
+  --region ap-south-1 \
+  --cluster mcp-fargate-cluster \
+  --services mcp-fargate-service
+```
+
+Then inspect:
+
+```text
+evidence/21-client-stateless-force-deploy.jsonl
+evidence/25-stateless-client-summary.json
+```
+
+## Evidence
+
+Evidence is included in `evidence/`.
+
+Important files:
+
+- `08-health.json`: live `/health` endpoint showing Redis mode.
+- `12-client-during-force-deploy.jsonl`: Redis-only attempt that still hit transport-level session failure.
+- `21-client-stateless-force-deploy.jsonl`: final successful stateless+Redis run.
+- `25-stateless-client-summary.json`: parsed success summary.
+- `28-cloudwatch-tail.txt`: ECS task logs from CloudWatch.
+- `screenshots/`: AWS Console screenshots.
+
+See `evidence/README.md` for a detailed evidence map.
+
+## AWS Console Evidence Captured
+
+The screenshots show:
+
+- ECR image pushed.
+- ECS task definition revision.
+- ECS service healthy before deployment test.
+- ECS logs from task.
+- Force new deployment menu.
+- Deployment in progress.
+- ALB target group draining old target.
+- ECR image after rebuild.
+- Revision 2 deployment in progress.
+- Revision 2 deployment success.
+- CloudFormation teardown in progress.
 
 ## Teardown
 
-Remove all resources:
+Delete ECS first:
 
 ```bash
-# Delete ECS stack first (depends on infrastructure)
-aws cloudformation delete-stack --stack-name mcp-ecs --region ap-south-1
+aws cloudformation delete-stack \
+  --region ap-south-1 \
+  --stack-name mcp-ecs
+```
 
-# Then delete infrastructure stack
-aws cloudformation delete-stack --stack-name mcp-infrastructure --region ap-south-1
+Then delete infrastructure:
+
+```bash
+aws cloudformation delete-stack \
+  --region ap-south-1 \
+  --stack-name mcp-infrastructure
+```
+
+If CloudFormation cannot delete ECR because images still exist:
+
+```bash
+aws ecr list-images \
+  --region ap-south-1 \
+  --repository-name mcp-fargate-server
+
+aws ecr batch-delete-image \
+  --region ap-south-1 \
+  --repository-name mcp-fargate-server \
+  --image-ids imageDigest=<digest>
+```
+
+In the captured test run, teardown completed after deleting the remaining ECR images.
+
+## Production Notes
+
+- Use ElastiCache with Multi-AZ or MemoryDB for stronger production durability.
+- Enable encryption in transit and Redis authentication for production.
+- Put Redis in private subnets.
+- Allow Redis inbound traffic only from the ECS task security group.
+- Do not rely on ALB sticky sessions as your durability layer.
+- Keep MCP tool operations idempotent where possible.
+- For server-sent event resumability, consider external event storage as a separate concern.
+
+## Main Lesson
+
+For MCP on ECS Fargate, there are two different kinds of state:
+
+1. Application/tool state.
+2. MCP transport/session-manager state.
+
+Moving only application state to Redis can still fail if the transport session manager is stateful and in memory.
+
+This repository demonstrates a practical ECS-safe pattern:
+
+```text
+stateless Streamable HTTP + external Redis logical session state
 ```

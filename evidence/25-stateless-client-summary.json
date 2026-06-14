@@ -1,0 +1,16 @@
+{
+  "total_lines": 423,
+  "http_status_counts": {
+    "200": 141
+  },
+  "unique_task_ids": [
+    "eb83d8d37aa448758abe33e410d17864",
+    "8454af6040484b64b252adf5d0448fff"
+  ],
+  "first_task_id": "eb83d8d37aa448758abe33e410d17864",
+  "last_task_id": "8454af6040484b64b252adf5d0448fff",
+  "max_state_size": 70,
+  "session_not_found_count": 0,
+  "error_rows": 0,
+  "session_complete": true
+}

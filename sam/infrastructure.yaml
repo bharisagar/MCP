@@ -192,6 +192,20 @@ Resources:
         - Key: Name
           Value: mcp-fargate-task-sg
 
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Redis security group - allows inbound from ECS tasks on port 6379
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref TaskSecurityGroup
+      Tags:
+        - Key: Name
+          Value: mcp-fargate-redis-sg
+
   # ============================================================
   # Application Load Balancer
   # ============================================================
@@ -278,6 +292,27 @@ Resources:
       LogGroupName: /ecs/mcp-fargate-test-client
       RetentionInDays: 7
 
+  # ============================================================
+  # Redis session state shared by all Fargate tasks
+  # ============================================================
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for MCP session Redis
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+
+  RedisCache:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      Engine: redis
+      CacheNodeType: cache.t4g.micro
+      NumCacheNodes: 1
+      VpcSecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+
 # ============================================================
 # Outputs
 # ============================================================
@@ -353,3 +388,15 @@ Outputs:
     Value: !Ref TestClientLogGroup
     Export:
       Name: !Sub "${AWS::StackName}-TestClientLogGroupName"
+
+  RedisEndpointAddress:
+    Description: Redis endpoint used by ECS tasks for shared MCP session state
+    Value: !GetAtt RedisCache.RedisEndpoint.Address
+    Export:
+      Name: !Sub "${AWS::StackName}-RedisEndpointAddress"
+
+  RedisEndpointPort:
+    Description: Redis endpoint port
+    Value: !GetAtt RedisCache.RedisEndpoint.Port
+    Export:
+      Name: !Sub "${AWS::StackName}-RedisEndpointPort"

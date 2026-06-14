@@ -41,4 +41,5 @@ def build_health_response(
         "task_id": _get_ecs_task_id(),
         "start_time": start_time.isoformat(),
         "active_sessions": session_store.active_session_count(),
+        "session_store": session_store.backend_name,
     }

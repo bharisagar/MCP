@@ -6,21 +6,22 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from src.health import build_health_response, _get_ecs_task_id
-from src.session_store import SessionStore
+from src.session_store import InMemorySessionStore
 
 
 def test_health_response_contains_required_fields():
-    store = SessionStore()
+    store = InMemorySessionStore()
     start = datetime(2025, 1, 1, tzinfo=timezone.utc)
     resp = build_health_response(store, start)
     assert resp["status"] == "healthy"
     assert "task_id" in resp
     assert resp["start_time"] == start.isoformat()
     assert resp["active_sessions"] == 0
+    assert resp["session_store"] == "memory"
 
 
 def test_health_response_counts_sessions():
-    store = SessionStore()
+    store = InMemorySessionStore()
     store.create_session("a")
     store.create_session("b")
     start = datetime(2025, 1, 1, tzinfo=timezone.utc)
